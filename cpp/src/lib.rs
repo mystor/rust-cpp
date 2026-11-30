@@ -71,15 +71,7 @@
 //! Behind the scene, it uses the `cc` crate.
 //!
 //! `cpp_build` tells cargo to rerun the build script when one of the Rust source files it
-//! parses changes. It doesn't track C++ headers included from `cpp!` macros, or files added
-//! with `cpp_build::Config::file`, so print `cargo:rerun-if-changed` for those yourself:
-//!
-//! ```no_run
-//! fn main() {
-//!     cpp_build::build("src/lib.rs");
-//!     println!("cargo:rerun-if-changed=src/header.h");
-//! }
-//! ```
+//! parses changes. It also tracks the C++ sources it compiles and the headers they include.
 //!
 //! ## Using external libraries
 //!
