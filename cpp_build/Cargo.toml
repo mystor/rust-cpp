@@ -19,7 +19,7 @@ docs-only = []
 parallel = ["cc/parallel"]
 
 [dependencies]
-cc = "1.0.38"
+cc = "1.6"
 cpp_common = { path = "../cpp_common", version = "=0.5.12" }
 syn = { version = "2.0", features=["full", "visit"] }
 proc-macro2 = "1.0"

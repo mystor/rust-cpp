@@ -71,10 +71,7 @@
 //! Behind the scene, it uses the `cc` crate.
 //!
 //! `cpp_build` tells cargo to rerun the build script when one of the Rust source files it
-//! parses changes. It also asks the compiler which headers and `cpp_build::Config::file`
-//! sources it read, and tracks those too. Sources added to a `cc::Build` before converting it
-//! into a `cpp_build::Config` are not tracked, so add them with `cpp_build::Config::file`
-//! instead, or print `cargo:rerun-if-changed` for them yourself.
+//! parses changes. It also tracks the C++ sources it compiles and the headers they include.
 //!
 //! ## Using external libraries
 //!

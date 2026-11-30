@@ -403,7 +403,6 @@ pub struct Config {
     cc: cc::Build,
     std_flag_set: bool,   // true if the -std flag was specified
     cargo_metadata: bool, // false if cargo metadata output was disabled
-    files: Vec<PathBuf>,  // extra C++ sources added with `file()`
 }
 
 impl Default for Config {
@@ -419,14 +418,10 @@ impl Default for Config {
 /// If the [`cc::Build`] has `cargo_metadata(false)`, also call
 /// [`Config::cargo_metadata`] with `false`. cpp_build can't read that setting
 /// from `cc`, so otherwise it still prints `cargo:rerun-if-changed` lines.
-///
-/// Sources already added to the [`cc::Build`] are compiled, but cpp_build can't
-/// list them, so editing them doesn't rerun the build script. Add them with
-/// [`Config::file`] after the conversion instead.
 impl From<cc::Build> for Config {
     fn from(mut cc: cc::Build) -> Self {
         cc.cpp(true).include(cargo_manifest_dir());
-        Self { cc, std_flag_set: false, cargo_metadata: true, files: Vec::new() }
+        Self { cc, std_flag_set: false, cargo_metadata: true }
     }
 }
 
@@ -478,7 +473,6 @@ impl Config {
     // XXX: Make sure this works with sizes logic
     /// Add a file which will be compiled
     pub fn file<P: AsRef<Path>>(&mut self, p: P) -> &mut Self {
-        self.files.push(p.as_ref().to_owned());
         self.cc.file(p);
         self
     }
@@ -696,43 +690,54 @@ In order to provide a better error message, the build script will exit successfu
         // to the proc-macro.
         self.cc.flag_if_supported("-fno-lto");
 
-        // Build the C++ library
-        if let Err(e) = self.cc.file(&filename).try_compile(LIB_NAME) {
+        // Have GCC and Clang list each source's headers in a `.d` file next to its object
+        let tool = if self.cargo_metadata { self.cc.try_get_compiler().ok() } else { None };
+        if tool.as_ref().is_some_and(|tool| !tool.is_like_msvc()) {
+            self.cc.flag("-MMD").flag("-MT").flag(DEPS_TARGET);
+        }
+
+        // Build the C++ library, keeping the objects to find their `.d` files
+        let objects = self.cc.file(&filename).try_compile_intermediates().and_then(|objects| {
+            let library = self.cc.try_create_archive(LIB_NAME, &objects)?;
+            cc::try_emit_link_directives(&self.cc, library)?;
+            Ok(objects)
+        });
+        let objects = objects.unwrap_or_else(|e| {
             let _ = writeln!(std::io::stderr(), "\n\nerror occurred: {}\n\n", e);
             #[cfg(not(feature = "docs-only"))]
             std::process::exit(1);
-        }
+            #[cfg(feature = "docs-only")]
+            Vec::new()
+        });
 
-        if self.cargo_metadata {
-            self.print_cpp_dependencies(&filename);
+        if let Some(tool) = tool {
+            self.print_cpp_dependencies(&tool, &objects);
         }
     }
 
-    /// Tell Cargo to rerun the build script when a header or a `file()` source changes, by asking
-    /// the compiler which files each source reads. If that fails, those files are left untracked.
-    fn print_cpp_dependencies(&self, generated: &Path) {
-        let tool = self.cc.get_compiler();
+    /// Tell Cargo to rerun the build script when a C++ source or one of its headers changes.
+    fn print_cpp_dependencies(&self, tool: &cc::Tool, objects: &[PathBuf]) {
         let current_dir = env::current_dir().unwrap_or_default();
         let mut printed = HashSet::new();
-        let sources = std::iter::once(generated).chain(self.files.iter().map(PathBuf::as_path));
-        for source in sources {
-            let deps = if tool.is_like_msvc() {
-                msvc_dependencies(&tool, source)
-            } else {
-                make_dependencies(&tool, source)
-            };
-            for dep in deps {
-                let dep = current_dir.join(dep);
-                // Files in `OUT_DIR` are regenerated on every run, and a path that doesn't exist
-                // counts as changed, so either would make Cargo rerun the build script every time.
-                if dep.starts_with(out_dir()) || !dep.is_file() {
-                    continue;
-                }
-                // Keep paths inside the package relative, so the build can be moved.
-                let dep = dep.strip_prefix(cargo_manifest_dir()).unwrap_or(&dep);
-                if printed.insert(dep.to_owned()) {
-                    println!("cargo:rerun-if-changed={}", dep.display());
-                }
+        let deps: Vec<PathBuf> = if tool.is_like_msvc() {
+            self.cc.get_files().flat_map(|source| msvc_dependencies(tool, source)).collect()
+        } else {
+            objects
+                .iter()
+                .flat_map(|object| make_dependencies(&object.with_extension("d")))
+                .collect()
+        };
+        for dep in deps {
+            let dep = current_dir.join(dep);
+            // Files in `OUT_DIR` are regenerated on every run, and a path that doesn't exist
+            // counts as changed, so either would make Cargo rerun the build script every time.
+            if dep.starts_with(out_dir()) || !dep.is_file() {
+                continue;
+            }
+            // Keep paths inside the package relative, so the build can be moved.
+            let dep = dep.strip_prefix(cargo_manifest_dir()).unwrap_or(&dep);
+            if printed.insert(dep.to_owned()) {
+                println!("cargo:rerun-if-changed={}", dep.display());
             }
         }
     }
@@ -741,27 +746,23 @@ In order to provide a better error message, the build script will exit successfu
 /// The make target name passed to the compiler with `-MT`.
 const DEPS_TARGET: &str = "cpp_build_deps";
 
-/// Ask GCC or Clang which files `source` reads, using `-MM` to leave out system headers.
-fn make_dependencies(tool: &cc::Tool, source: &Path) -> Vec<PathBuf> {
-    let output = tool.to_command().args(["-MM", "-MT", DEPS_TARGET]).arg(source).output();
-    match output {
-        Ok(output) if output.status.success() => {
-            let output = String::from_utf8_lossy(&output.stdout);
-            parse_make_deps(&output).into_iter().map(PathBuf::from).collect()
+/// Read the files GCC or Clang listed in `depfile`.
+fn make_dependencies(depfile: &Path) -> Vec<PathBuf> {
+    match std::fs::read(depfile) {
+        Ok(text) => {
+            let text = String::from_utf8_lossy(&text);
+            parse_make_deps(&text).into_iter().map(PathBuf::from).collect()
         }
-        _ => Vec::new(),
+        Err(_) => Vec::new(),
     }
 }
 
-/// Ask cl.exe or clang-cl which files `source` reads. `/Zs` only checks the syntax, and
-/// `/showIncludes` lists the headers but not `source` itself, so `source` is added separately.
+/// Ask cl.exe or clang-cl which files `source` reads, with `/Zs` so it only checks the syntax.
 fn msvc_dependencies(tool: &cc::Tool, source: &Path) -> Vec<PathBuf> {
     let mut command = tool.to_command();
     // Keep the output in English on localized systems, as rustc and cc do.
     command.env("VSLANG", "1033");
-    // `Tool::is_like_clang_cl` needs cc 1.2.8, and cpp_build supports older versions.
-    let file_name = tool.path().file_name().unwrap_or_default().to_string_lossy();
-    if file_name.to_ascii_lowercase().contains("clang-cl") {
+    if tool.is_like_clang_cl() {
         command.args(["/Zs", "/showIncludes:user", "--"]).arg(source);
     } else {
         command.args(["/Zs", "/showIncludes"]);
@@ -787,10 +788,7 @@ fn msvc_dependencies(tool: &cc::Tool, source: &Path) -> Vec<PathBuf> {
         Ok(output) if output.status.success() => output,
         _ => return Vec::new(),
     };
-    // cl.exe prints the list to stdout, or to stderr when preprocessing with `/E`, `/EP` or `/P`,
-    // so read both.
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
     let headers = parse_show_includes(&text).into_iter().map(PathBuf::from);
     std::iter::once(source.to_owned())
         .chain(headers.filter(|header| !system_dirs.iter().any(|dir| header.starts_with(dir))))
@@ -839,7 +837,7 @@ fn test_parse_show_includes() {
     assert!(parse_show_includes("cl : Command line warning D9002 : ignoring option").is_empty());
 }
 
-/// Parse the files listed in `-MM -MT cpp_build_deps` output, which uses Makefile syntax.
+/// Parse the files listed in a `.d` file, which uses Makefile syntax.
 fn parse_make_deps(output: &str) -> Vec<String> {
     let Some(deps) =
         output.trim_start().strip_prefix(DEPS_TARGET).and_then(|d| d.strip_prefix(':'))

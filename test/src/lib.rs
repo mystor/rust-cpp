@@ -9,6 +9,9 @@ mod inner;
 #[cfg(test)]
 mod inner_sibling;
 
+#[cfg(test)]
+mod headers;
+
 // Test that module resolution works correctly with inline modules.
 #[cfg(test)]
 mod nomod {
